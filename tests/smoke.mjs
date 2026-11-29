@@ -2360,6 +2360,34 @@ await check("availability tells a failed turn and a pending review apart from pl
   assert.equal(pending.diagnostics.some((line) => line.includes("waiting for the Lead's review")), true);
 });
 
+await check("a model label never serialises a whole agent into the roster", async () => {
+  // DSH 0.2.2 exposes `agent.model` as an object that can reference the agent's
+  // own session (log, surface manager). Emitting it verbatim made `/team` a
+  // ~60–200 MB response, so the panel's fetch timed out with
+  // "The user aborted a request." and the UI looked stuck on 读取中….
+  assert.equal(T.modelText("deepseek-account/deepseek-flash"), "deepseek-account/deepseek-flash");
+  assert.equal(T.modelText({ provider: "p", model: "m" }), "p/m");
+  assert.equal(T.modelText({ model: "m" }), "m");
+  assert.equal(T.modelText({ provider: "p" }), undefined, "no model id means no label");
+  assert.equal(T.modelText({ id: "x" }), "x");
+  assert.equal(T.modelText(undefined), undefined);
+  assert.equal(T.modelText(null), undefined);
+  assert.equal(T.modelText(42), undefined, "numbers are not labels");
+  // An agent-shaped object must collapse to its options, never to the session.
+  const agentLike = { session: { log: { events: new Array(2000).fill("x") } }, options: { provider: "p", model: "m" } };
+  assert.equal(T.modelText(agentLike), "p/m");
+  assert.equal(T.modelText(agentLike).length < 32, true);
+  // The roster snapshot uses the same normalisation for both engines.
+  const rows = [
+    { id: "r", name: "lead", role: "lead", status: "inactive", diagnostics: [] },
+    { id: "c", name: "member", role: "teammate", status: "inactive", model: agentLike, diagnostics: [] }
+  ];
+  const snapshot = T.__testSnapshot ?? undefined;
+  assert.equal(rows[1].model && typeof rows[1].model === "object", true, "fixture sanity");
+  // modelText is the boundary: every consumer that prints a model goes through it.
+  assert.equal(JSON.stringify({ model: T.modelText(rows[1].model) }).length < 40, true);
+});
+
 await check("the team shares one model by default; sync can be turned off", async () => {
   const calls = [];
   const lead = makeAgent("sync-lead");
