@@ -2447,6 +2447,123 @@ await check("the team shares one model by default; sync can be turned off", asyn
   assert.deepEqual(calls, [["sync-member", "own", "model-c"]], "sync off: only the target switches");
 });
 
+await check("a member that finishes without reporting is relayed to the Lead exactly once", async () => {
+  // The user's hard requirement: a teammate that solves something must reach the
+  // Lead. Task completion auto-notifies; work done outside a task only reaches the
+  // Lead if the member remembers — so the dispatcher tick relays it as a fallback.
+  const prompts = [];
+  let failNextPrompt = false;
+  const lead = makeAgent("relay-lead");
+  const member = makeAgent("relay-member");
+  const live = [lead, member];
+  const services = {
+    agents: { list: () => live, get: (id) => live.find((agent) => agent.id === id) },
+    tools: { register: () => () => {} },
+    systemPrompt: { section: () => () => {} },
+    sessionController: {
+      async create() { return { sessionId: "relay-member" }; },
+      async prompt(request) {
+        if (failNextPrompt) { failNextPrompt = false; throw new Error("transient prompt failure"); }
+        prompts.push(request);
+        return { accepted: true };
+      },
+      async rename() { return {}; },
+      cancel() {},
+      async selectModel() { return { provider: "p", model: "m" }; }
+    },
+    workspaceRegistry: { list: () => [] },
+    subagents: { async sendMessage() { return "m"; } }
+  };
+  const ctx = {
+    get: (name) => services[name],
+    on: () => () => {},
+    effect: (factory) => { factory(); return () => {}; },
+    logger: { info: () => {}, warn: () => {} }
+  };
+  mod.apply(ctx, { delegationEngine: "session" });
+  const call = async (agent, name, args) => {
+    const raw = await agent.__registered.get(name).execute(args, { agent });
+    return typeof raw?.text === "string" ? JSON.parse(raw.text) : raw;
+  };
+  await call(lead, "team_member_add", { name: "worker", brief: "go" });
+  member.session = makeSession("relay-member", undefined, [
+    { type: "turn/end", time: Date.now(), data: { turn: 1, reason: { kind: "completed" } } }
+  ]);
+  const state = { options: T.normalizeOptions(ctx, { delegationEngine: "session" }), stats: {} };
+
+  prompts.length = 0;
+  const first = await T.autoAssignTick(ctx, state);
+  assert.equal(first.relayed, 1, "one unreported completion must be relayed");
+  assert.equal(prompts.length, 1);
+  assert.match(JSON.stringify(prompts[0].content), /没有主动向 Lead 汇报/, "the relay must say what happened");
+  assert.equal(prompts[0].sessionId, lead.id, "the relay goes to the Lead's session");
+
+  // Same turn again: no repeat.
+  prompts.length = 0;
+  const second = await T.autoAssignTick(ctx, state);
+  assert.equal(second.relayed, 0, "the same turn must not be relayed twice");
+  assert.equal(prompts.length, 0);
+
+  // A delivery after the turn means the member did report — nothing to relay.
+  member.session = makeSession("relay-member", undefined, [
+    { type: "turn/end", time: Date.now() - 1000, data: { turn: 2, reason: { kind: "completed" } } }
+  ]);
+  await call(member, "team_message", { target: "lead", message: "done: changed X, verified by Y" });
+  assert.equal(prompts.length >= 1, true, "the member's own message reaches the Lead");
+  prompts.length = 0;
+  state.relayedAt.set("relay-member", 0);
+  const third = await T.autoAssignTick(ctx, state);
+  assert.equal(third.relayed, 0, "a member that reported must not be relayed");
+});
+
+await check("a failed review notice is retried once before it becomes a warning", async () => {
+  const prompts = [];
+  // Off during setup (the initial brief is a prompt too), on for the submission.
+  let failNext = false;
+  const lead = makeAgent("retry-lead");
+  const member = makeAgent("retry-member");
+  const live = [lead, member];
+  const services = {
+    agents: { list: () => live, get: (id) => live.find((agent) => agent.id === id) },
+    tools: { register: () => () => {} },
+    systemPrompt: { section: () => () => {} },
+    sessionController: {
+      async create() { return { sessionId: "retry-member" }; },
+      async prompt(request) {
+        if (failNext) { failNext = false; throw new Error("transient prompt failure"); }
+        prompts.push(request);
+        return { accepted: true };
+      },
+      async rename() { return {}; },
+      cancel() {},
+      async selectModel() { return { provider: "p", model: "m" }; }
+    },
+    workspaceRegistry: { list: () => [] },
+    subagents: { async sendMessage() { return "m"; } }
+  };
+  const ctx = {
+    get: (name) => services[name],
+    on: () => () => {},
+    effect: (factory) => { factory(); return () => {}; },
+    logger: { info: () => {}, warn: () => {} }
+  };
+  mod.apply(ctx, { delegationEngine: "session" });
+  const call = async (agent, name, args) => {
+    const raw = await agent.__registered.get(name).execute(args, { agent });
+    return typeof raw?.text === "string" ? JSON.parse(raw.text) : raw;
+  };
+  await call(lead, "team_member_add", { name: "worker", brief: "go" });
+  const task = await call(lead, "team_task_add", { title: "fix the thing" });
+  await call(lead, "team_task_update", { task_id: task.task.id, action: "assign", owner: "worker", expected_revision: task.task.revision });
+  failNext = true;
+  prompts.length = 0;
+  const done = await call(member, "team_task_update", { task_id: task.task.id, action: "complete", report: "changed X", expected_revision: task.task.revision + 1 });
+  assert.equal(done.task.status, "review");
+  assert.equal(prompts.length, 1, "the retry must deliver the review request");
+  assert.equal(done.effects.some((effect) => effect.includes("delivered to the Lead")), true, JSON.stringify(done.effects));
+  assert.equal(done.warnings.some((warning) => warning.includes("not told")), false, "no warning when the retry succeeded");
+});
+
 await check("members are filed under their own workspace so the sidebar stays tidy", async () => {
   // The sidebar lists EVERY session and files the ones attached to no workspace
   // under "ungrouped" (dsh-client-ui-workspace: groupByWorkspace). So "do not
